@@ -3,3 +3,9 @@ __pycache__/
 *M.sh
 outputs/
 *.pth
+classification/data/
+.vscode/
+*.tar.gz
+*.tar
+paper/
+classification/outputs/

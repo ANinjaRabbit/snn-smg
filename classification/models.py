@@ -1,18 +1,60 @@
 # from visualizer import get_local
 import torch
-import torchinfo
 import torch.nn as nn
-from spikingjelly.clock_driven.neuron import (
-    MultiStepParametricLIFNode,
-    MultiStepLIFNode,
-)
-from spikingjelly.clock_driven import layer
-from timm.models.layers import to_2tuple, trunc_normal_, DropPath
-from timm.models.registry import register_model
-from timm.models.vision_transformer import _cfg
-from einops.layers.torch import Rearrange
+from spikingjelly.clock_driven.neuron import MultiStepLIFNode
+from timm.models.layers import trunc_normal_, DropPath
 import torch.nn.functional as F
 from functools import partial
+
+
+def spike_activation_map(spikes, tau=2.0, mode="rate"):
+    """Spike activation map for spikes shaped [T, B, C, H, W]."""
+    spikes = spikes.detach().float()
+    if mode == "rate":
+        maps = spikes.mean(dim=(0, 2)).unsqueeze(0).repeat(spikes.shape[0], 1, 1, 1)
+        return maps
+    if mode != "isi":
+        raise ValueError(f"Unsupported SAM mode: {mode}")
+
+    decay = torch.exp(torch.tensor(-1.0 / tau, device=spikes.device, dtype=spikes.dtype))
+    trace = torch.zeros_like(spikes[0])
+    maps = []
+    for spike_t in spikes:
+        maps.append((spike_t * trace).sum(dim=1))
+        trace = trace * decay + spike_t
+    maps = torch.stack(maps, dim=0)
+    return maps
+
+
+def snn_crafted_grad_cam(spikes, eps=1e-6):
+    """SNN-crafted Grad-CAM for spike activations shaped [T, B, C, H, W]."""
+    grads = spikes.grad
+    if grads is None:
+        raise RuntimeError("Gradients are missing. Run backward() before Grad-CAM.")
+
+    activations = spikes.detach().float()
+    grads = grads.detach().float()
+    weights = grads.mean(dim=(0, 3, 4), keepdim=True)
+    maps = torch.relu((weights * activations).sum(dim=2))
+    return maps
+
+
+def sum_of_masked_gradient(spikes, sign="positive"):
+    """SMG: sum positive spike-masked gradients over time and channels."""
+    grads = spikes.grad
+    if grads is None:
+        raise RuntimeError("Gradients are missing. Run backward() before SMG.")
+
+    activations = spikes.detach().float()
+    grads = grads.detach().float()
+    if sign == "positive":
+        masked = torch.relu(activations * grads)
+    elif sign == "abs":
+        masked = activations * grads.abs()
+    else:
+        raise ValueError(f"Unsupported SMG sign: {sign}")
+
+    return masked.sum(dim=(0, 2)).unsqueeze(0)
 
 
 class BNAndPadLayer(nn.Module):
@@ -145,6 +187,8 @@ class MS_ConvBlock(nn.Module):
         mlp_ratio=4.0,
     ):
         super().__init__()
+        self.last_spikes = None
+        self.keep_spike_grad = False
 
         self.Conv = SepConv(dim=dim)
         # self.Conv = MHMC(dim=dim)
@@ -167,7 +211,11 @@ class MS_ConvBlock(nn.Module):
 
         x = self.Conv(x) + x
         x_feat = x
-        x = self.bn1(self.conv1(self.lif1(x).flatten(0, 1))).reshape(T, B, 4 * C, H, W)
+        spikes = self.lif1(x)
+        self.last_spikes = spikes
+        if self.keep_spike_grad and spikes.requires_grad:
+            spikes.retain_grad()
+        x = self.bn1(self.conv1(spikes.flatten(0, 1))).reshape(T, B, 4 * C, H, W)
         x = self.bn2(self.conv2(self.lif2(x).flatten(0, 1))).reshape(T, B, C, H, W)
         x = x_feat + x
 
@@ -248,6 +296,8 @@ class MS_Attention_RepConv_qkv_id(nn.Module):
         self.attn_lif = MultiStepLIFNode(
             tau=2.0, v_threshold=0.5, detach_reset=True, backend="cupy"
         )
+        self.last_spikes = None
+        self.keep_spike_grad = False
 
         self.proj_conv = nn.Sequential(
             RepConv(dim, dim, bias=False), nn.BatchNorm2d(dim)
@@ -292,6 +342,9 @@ class MS_Attention_RepConv_qkv_id(nn.Module):
 
         x = x.transpose(3, 4).reshape(T, B, C, N).contiguous()
         x = self.attn_lif(x).reshape(T, B, C, H, W)
+        self.last_spikes = x
+        if self.keep_spike_grad and x.requires_grad:
+            x.retain_grad()
         x = x.reshape(T, B, C, H, W)
         x = x.flatten(0, 1)
         x = self.proj_conv(x).reshape(T, B, C, H, W)
@@ -399,6 +452,15 @@ class Spiking_vit_MetaFormer(nn.Module):
         self.num_classes = num_classes
         self.depths = depths
         self.T = 1
+        self.collect_sam = False
+        self.collect_grad_cam = False
+        self.sam_tau = 2.0
+        self.sam_mode = "rate"
+        self.sam_maps = {}
+        self.grad_cam_maps = {}
+        self.target_layers = "cnn,attn3_0"
+        self.smg_sign = "positive"
+        self.selected_spikes = {}
         # embed_dim = [64, 128, 256, 512]
 
         dpr = [
@@ -516,6 +578,80 @@ class Spiking_vit_MetaFormer(nn.Module):
             )
         self.apply(self._init_weights)
 
+    def set_target_layers(self, target_layers="cnn,attn3_0"):
+        self.target_layers = target_layers
+        self.selected_spikes = {}
+
+    def enable_sam(self, enabled=True, tau=2.0, mode="rate"):
+        self.collect_sam = enabled
+        self.sam_tau = tau
+        self.sam_mode = mode
+        self.sam_maps = {}
+
+    def enable_grad_cam(self, enabled=True):
+        self.collect_grad_cam = enabled
+        self.grad_cam_maps = {}
+        for _, module in self._all_visual_layers().items():
+            module.keep_spike_grad = False
+        if enabled:
+            for _, module in self._selected_visual_layers().items():
+                module.keep_spike_grad = True
+
+    def set_smg_options(self, sign="positive"):
+        self.smg_sign = sign
+
+    def _all_visual_layers(self):
+        layers = {
+            "cnn1": self.ConvBlock1_1[-1],
+            "cnn2": self.ConvBlock1_2[-1],
+        }
+        layers.update({f"attn3_{i}": block.attn for i, block in enumerate(self.block3)})
+        layers.update({f"attn4_{i}": block.attn for i, block in enumerate(self.block4)})
+        return layers
+
+    def _selected_visual_layers(self):
+        layer_names = []
+        for group in self.target_layers.split(","):
+            group = group.strip()
+            if group == "cnn":
+                layer_names.extend(["cnn1", "cnn2"])
+            elif group == "attn":
+                layer_names.extend(
+                    [f"attn3_{i}" for i in range(len(self.block3))]
+                    + [f"attn4_{i}" for i in range(len(self.block4))]
+                )
+            elif group:
+                layer_names.append(group)
+        all_layers = self._all_visual_layers()
+        return {name: all_layers[name] for name in layer_names}
+
+    def _save_selected_spikes(self):
+        self.selected_spikes = {
+            name: module.last_spikes
+            for name, module in self._selected_visual_layers().items()
+            if module.last_spikes is not None
+        }
+
+    def build_grad_cam_maps(self):
+        self.grad_cam_maps = {
+            name: snn_crafted_grad_cam(spikes)
+            for name, spikes in self.selected_spikes.items()
+        }
+        return self.grad_cam_maps
+
+    def build_smg_maps(self):
+        signs = [self.smg_sign]
+        if self.smg_sign == "all":
+            signs = ["positive", "abs"]
+        label_map = {"positive": "SMG+", "abs": "SMG-abs"}
+        return {
+            label_map[sign]: {
+                name: sum_of_masked_gradient(spikes, sign=sign)
+                for name, spikes in self.selected_spikes.items()
+            }
+            for sign in signs
+        }
+
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
             trunc_normal_(m.weight, std=0.02)
@@ -526,6 +662,9 @@ class Spiking_vit_MetaFormer(nn.Module):
             nn.init.constant_(m.weight, 1.0)
 
     def forward_features(self, x):
+        self.sam_maps = {}
+        self.grad_cam_maps = {}
+        self.selected_spikes = {}
         x = self.downsample1_1(x)
         for blk in self.ConvBlock1_1:
             x = blk(x)
@@ -546,6 +685,12 @@ class Spiking_vit_MetaFormer(nn.Module):
         x = self.downsample4(x)
         for blk in self.block4:
             x = blk(x)
+        self._save_selected_spikes()
+        if self.collect_sam:
+            self.sam_maps = {
+                name: spike_activation_map(spikes, self.sam_tau, self.sam_mode)
+                for name, spikes in self.selected_spikes.items()
+            }
         return x  # T,B,C,N
 
     def forward(self, x):
@@ -564,6 +709,7 @@ class Spiking_vit_MetaFormer(nn.Module):
 
 
 def metaspikformer_8_384(**kwargs):
+    num_classes = kwargs.pop("num_classes", 1000)
     model = Spiking_vit_MetaFormer(
         img_size_h=224,
         img_size_w=224,
@@ -572,7 +718,7 @@ def metaspikformer_8_384(**kwargs):
         num_heads=8,
         mlp_ratios=4,
         in_channels=3,
-        num_classes=1000,
+        num_classes=num_classes,
         qkv_bias=False,
         norm_layer=partial(nn.LayerNorm, eps=1e-6),
         depths=8,
@@ -583,6 +729,7 @@ def metaspikformer_8_384(**kwargs):
 
 
 def metaspikformer_8_512(**kwargs):
+    num_classes = kwargs.pop("num_classes", 1000)
     model = Spiking_vit_MetaFormer(
         img_size_h=224,
         img_size_w=224,
@@ -591,7 +738,7 @@ def metaspikformer_8_512(**kwargs):
         num_heads=8,
         mlp_ratios=4,
         in_channels=3,
-        num_classes=1000,
+        num_classes=num_classes,
         qkv_bias=False,
         norm_layer=partial(nn.LayerNorm, eps=1e-6),
         depths=8,
@@ -602,6 +749,7 @@ def metaspikformer_8_512(**kwargs):
 
 
 def metaspikformer_8_768(**kwargs):
+    num_classes = kwargs.pop("num_classes", 1000)
     model = Spiking_vit_MetaFormer(
         img_size_h=224,
         img_size_w=224,
@@ -610,7 +758,7 @@ def metaspikformer_8_768(**kwargs):
         num_heads=8,
         mlp_ratios=4,
         in_channels=3,
-        num_classes=1000,
+        num_classes=num_classes,
         qkv_bias=False,
         norm_layer=partial(nn.LayerNorm, eps=1e-6),
         depths=8,
@@ -618,7 +766,4 @@ def metaspikformer_8_768(**kwargs):
         **kwargs,
     )
     return model
-
-
-from timm.models import create_model
 

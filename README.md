@@ -1,132 +1,113 @@
-# Spike-driven Transformer V2: Meta Spiking Neural Network Architecture Inspiring the Design of Next-generation Neuromorphic Chips ([ICLR2024](https://openreview.net/forum?id=1SIBN5Xyw7))
+# Spike-Driven Transformer V2 SAM Visualization
 
-[Man Yao](https://scholar.google.com/citations?user=eE4vvp0AAAAJ), [Jiakui Hu](https://github.com/jkhu29), [Tianxiang Hu](), [Yifan Xu](https://scholar.google.com/citations?hl=zh-CN&user=pbcoTgsAAAAJ), [Zhaokun Zhou](https://scholar.google.com/citations?user=4nz-h1QAAAAJ), [Yonghong Tian](https://scholar.google.com/citations?user=fn6hJx0AAAAJ), [Bo Xu](), [Guoqi Li](https://scholar.google.com/citations?user=qCfE--MAAAAJ&)
+This is a simplified inference-only version of the original classification code.
+It loads images from a folder and saves Spike Activation Map visualizations from
+the first two CNN blocks. It can also evaluate a full labeled validation set.
 
-BICLab, Institute of Automation, Chinese Academy of Sciences
-
----
-
-:rocket:  :rocket:  :rocket: **News**:
-
-- **Jan. 16, 2024**: Accepted as poster in ICLR2024.
-- **Feb. 15, 2024**: Release the training and inference codes in classification tasks.
-- **Apr. 19, 2024**: Release the [pre-trained ckpts and training logs](https://drive.google.com/drive/folders/12JcIRG8BF6JcgPsXIetSS14udtHXeSSx?usp=sharing) of SDT-v2.
-
-TODO:
-
-- [x] Upload train and test scripts.
-- [x] Upload checkpoints.
-
-## Abstract
-
-Neuromorphic computing, which exploits Spiking Neural Networks (SNNs) on neuromorphic chips, is a promising energy-efficient alternative to traditional AI. CNN-based SNNs are the current mainstream of neuromorphic computing. By contrast, no neuromorphic chips are designed especially for Transformer-based SNNs, which have just emerged, and their performance is only on par with CNN-based SNNs, offering no distinct advantage. In this work, we propose a general Transformer-based SNN architecture, termed as "Meta-SpikeFormer", whose goals are: (1) **Lower-power**, supports the spike-driven paradigm that there is only sparse addition in the network; (2) **Versatility**, handles various vision tasks; (3) **High-performance**, shows overwhelming performance advantages over CNN-based SNNs; (4) **Meta-architecture**, provides inspiration for future next-generation Transformer-based neuromorphic chip designs. Specifically, we extend the [Spike-driven Transformer](https://github.com/BICLab/Spike-Driven-Transformer) into a meta architecture, and explore the impact of structure, spike-driven self-attention, and skip connection on its performance. On ImageNet-1K, Meta-SpikeFormer achieves **80.0% top-1 accuracy** (55M), surpassing the current state-of-the-art (SOTA) SNN baselines (66M) by 3.7%. This is the first direct training SNN backbone that can simultaneously **supports classification, detection, and segmentation**, obtaining SOTA results in SNNs. Finally, we discuss the inspiration of the meta SNN architecture for neuromorphic chip design.
-
-![V2](./img/300_spike_driven_transformer_v2_me.png)
-
-## Classification
-
-### Requirements
-
-```python3
-pytorch >= 2.0.0
-cupy
-spikingjelly == 0.0.0.0.12
-```
-
-### Results on Imagenet-1K
-
-Pre-trained ckpts and training logs of 55M: [here](https://drive.google.com/drive/folders/12JcIRG8BF6JcgPsXIetSS14udtHXeSSx?usp=sharing).
-
-### Train & Test
-
-The hyper-parameters are in `./conf/`.
-
-Train:
+## Usage
 
 ```shell
-torchrun --standalone --nproc_per_node=8 \
-  main_finetune.py \
-  --batch_size 128 \
-  --blr 6e-4 \
-  --warmup_epochs 10 \
-  --epochs 200 \
+cd classification
+
+python test_visualize.py \
+  --input_dir /path/to/images \
+  --output_dir outputs/sam \
+  --checkpoint /path/to/checkpoint.pth \
   --model metaspikformer_8_512 \
-  --data_path /your/data/path \
-  --output_dir outputs/T1 \
-  --log_dir outputs/T1 \
-  --model_mode ms \
-  --dist_eval
-```
-
-Finetune:
-
-> Please download caformer_b36_in21_ft1k.pth first following [PoolFormer](https://github.com/sail-sg/poolformer).
-
-```shell
-torchrun --standalone --nproc_per_node=8 \
-  main_finetune.py \
-  --batch_size 24 \
-  --blr 2e-5 \
-  --warmup_epochs 5 \
-  --epochs 50 \
-  --model metaspikformer_8_512 \
-  --data_path /your/data/path \
-  --output_dir outputs/T4 \
-  --log_dir outputs/T4 \
-  --model_mode ms \
-  --dist_eval \
-  --finetune /your/ckpt/path \
+  --num_classes 1000 \
   --time_steps 4 \
-  --kd \
-  --teacher_model caformer_b36_in21ft1k \
-  --distillation_type hard
+  --visuals both \
+  --target_layers cnn,attn3_0
 ```
 
-Test:
+For CIFAR-10 checkpoints, use:
 
 ```shell
-python main_finetune.py --batch_size 128 --model metaspikformer_8_512 --data_path /your/data/path --eval --resume /your/ckpt/path
+python test_visualize.py \
+  --input_dir /path/to/images \
+  --output_dir outputs/sam \
+  --checkpoint /path/to/checkpoint.pth \
+  --model metaspikformer_8_512 \
+  --num_classes 10 \
+  --norm cifar10
 ```
 
-### Data Prepare
+Each output image is a grid: rows are layers, columns are visualization methods
+(`Original`, `SAM`, `Grad-CAM`, `SMG`).
 
-ImageNet with the following folder structure, you can extract imagenet by this [script](https://gist.github.com/BIGBALLON/8a71d225eff18d88e469e6ea9b39cef4).
+`--visuals` can be `sam`, `gradcam`, `smg`, `both`, or `all`. The Grad-CAM
+option implements the SNN-crafted Grad-CAM definition used as a comparison
+method in the SAM paper: target-class gradients are averaged over time and
+space to weight spike activations, followed by ReLU and normalization.
+
+`smg` means Sum of Masked Gradient: spike activations are multiplied pointwise by
+their target-class gradients, then summed over time and channels to form a
+heatmap. SMG can be adjusted with `--smg_sign positive|abs`.
+Use `--smg_grad_norm mean` to normalize gradients by their mean absolute value
+before multiplication.
+
+`--sam_mode` can be `rate` or `isi`. The default `rate` mode visualizes the spike
+firing probability, which is usually more stable for models with few timesteps.
+`--sam_time_view sum|step` controls whether SAM is shown as one time-summed map
+or one column per timestep. Per-timestep display is most useful with `isi`.
+
+`--target_layers` defaults to `cnn,attn3_0`, which visualizes the first two CNN
+blocks plus the shallowest attention block. You can choose specific layers such
+as `cnn`, `attn3_0`, `attn4_1`, or all attention layers with `attn`.
+
+## Full Validation
+
+Prepare the official ImageNet-1K validation tarball first:
 
 ```shell
-│imagenet/
-├──train/
-│  ├── n01440764
-│  │   ├── n01440764_10026.JPEG
-│  │   ├── n01440764_10027.JPEG
-│  │   ├── ......
-│  ├── ......
-├──val/
-│  ├── n01440764
-│  │   ├── ILSVRC2012_val_00000293.JPEG
-│  │   ├── ILSVRC2012_val_00002138.JPEG
-│  │   ├── ......
-│  ├── ......
+cd classification
+
+python prepare_imagenet_val.py \
+  --val_tar /path/to/ILSVRC2012_img_val.tar \
+  --devkit /path/to/ILSVRC2012_devkit_t12.tar.gz \
+  --output_dir /path/to/imagenet_val
 ```
 
-## Contact Information
+For ImageFolder-style validation data:
 
+```shell
+cd classification
+
+python test_visualize.py \
+  --val_dir /path/to/val \
+  --checkpoint /path/to/checkpoint.pth \
+  --model metaspikformer_8_512 \
+  --num_classes 1000 \
+  --time_steps 4
 ```
-@inproceedings{
-yao2024spikedriven,
-title={Spike-driven Transformer V2: Meta Spiking Neural Network Architecture Inspiring the Design of Next-generation Neuromorphic Chips},
-author={Man Yao and JiaKui Hu and Tianxiang Hu and Yifan Xu and Zhaokun Zhou and Yonghong Tian and Bo XU and Guoqi Li},
-booktitle={The Twelfth International Conference on Learning Representations},
-year={2024},
-url={https://openreview.net/forum?id=1SIBN5Xyw7}
-}
+
+The validation folder should follow the standard `ImageFolder` structure:
+
+```text
+val/
+  class_0/
+    image.jpg
+  class_1/
+    image.jpg
 ```
 
-For help or issues using this git, please submit a GitHub issue.
+For CIFAR-10 validation:
 
-For other communications related to this git, please contact `manyao@ia.ac.cn` and `jkhu29@stu.pku.edu.cn`.
+```shell
+python test_visualize.py \
+  --val_dir /path/to/cifar10_root \
+  --eval_dataset cifar10 \
+  --checkpoint /path/to/checkpoint.pth \
+  --model metaspikformer_8_512 \
+  --num_classes 10 \
+  --norm cifar10
+```
 
-## Thanks
+You can pass both `--val_dir` and `--input_dir` in one run; validation runs first,
+then visualization images are saved.
 
-Our implementation is mainly based on the following codebases. We gratefully thank the authors for their wonderful works.
+## Main Files
 
-[deit](https://github.com/facebookresearch/deit)
+- `classification/models.py`: Meta-SpikeFormer model and SAM collection.
+- `classification/test_visualize.py`: folder-based inference and visualization.
+- `classification/prepare_imagenet_val.py`: ImageNet validation-set organizer.
