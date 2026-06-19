@@ -1,72 +1,46 @@
-# Spike-Driven Transformer V2 SAM Visualization
+# Spike-Driven Transformer V2 Visualization
 
-This is a simplified inference-only version of the original classification code.
-It loads images from a folder and saves Spike Activation Map visualizations from
-the first two CNN blocks. It can also evaluate a full labeled validation set.
+This repository is a compact inference and visualization workspace for
+Spike-Driven Transformer V2. Training and finetuning code has been removed. The
+main entry points are:
 
-## Usage
+- folder/image visualization with SAM, SNN-crafted Grad-CAM, and SMG
+- ImageFolder or CIFAR-10 validation
+- ImageNet-1K validation-set preparation
+- deletion/insertion faithfulness evaluation
+
+## Visualization
 
 ```shell
 cd classification
 
 python test_visualize.py \
   --input_dir /path/to/images \
-  --output_dir outputs/sam \
+  --output_dir outputs/vis \
   --checkpoint /path/to/checkpoint.pth \
   --model metaspikformer_8_512 \
   --num_classes 1000 \
   --time_steps 4 \
-  --visuals both \
-  --target_layers cnn,attn3_0
+  --visuals all \
+  --sam_mode isi \
+  --smg_sign all \
+  --target_layers cnn
 ```
 
-For CIFAR-10 checkpoints, use:
+Each output image is a grid. Rows are target layers and columns are methods
+(`Original`, `SAM`, `Grad-CAM`, `SMG+`, `SMG-abs`). The default target layer
+group is `cnn`, which expands to `cnn1,cnn2`. Attention layers can still be
+requested explicitly, for example `--target_layers attn3_0`.
 
-```shell
-python test_visualize.py \
-  --input_dir /path/to/images \
-  --output_dir outputs/sam \
-  --checkpoint /path/to/checkpoint.pth \
-  --model metaspikformer_8_512 \
-  --num_classes 10 \
-  --norm cifar10
-```
+Useful options:
 
-Each output image is a grid: rows are layers, columns are visualization methods
-(`Original`, `SAM`, `Grad-CAM`, `SMG`).
+- `--visuals sam|gradcam|smg|both|all`
+- `--smg_sign positive|abs|all`
+- `--sam_mode isi|rate`
+- `--sam_time_view sum|step`
+- `--image_weight 0.5`
 
-`--visuals` can be `sam`, `gradcam`, `smg`, `both`, or `all`. The Grad-CAM
-option implements the SNN-crafted Grad-CAM definition used as a comparison
-method in the SAM paper: target-class gradients are averaged over time and
-space to weight spike activations, followed by ReLU and normalization.
-
-`smg` means Sum of Masked Gradient: spike activations are multiplied pointwise by
-their target-class gradients, then summed over time and channels to form a
-heatmap. SMG can be adjusted with `--smg_sign positive|abs`.
-Use `--smg_grad_norm mean` to normalize gradients by their mean absolute value
-before multiplication.
-
-`--sam_mode` can be `rate` or `isi`. The default `rate` mode visualizes the spike
-firing probability, which is usually more stable for models with few timesteps.
-`--sam_time_view sum|step` controls whether SAM is shown as one time-summed map
-or one column per timestep. Per-timestep display is most useful with `isi`.
-
-`--target_layers` defaults to `cnn,attn3_0`, which visualizes the first two CNN
-blocks plus the shallowest attention block. You can choose specific layers such
-as `cnn`, `attn3_0`, `attn4_1`, or all attention layers with `attn`.
-
-## Full Validation
-
-Prepare the official ImageNet-1K validation tarball first:
-
-```shell
-cd classification
-
-python prepare_imagenet_val.py \
-  --val_tar /path/to/ILSVRC2012_img_val.tar \
-  --devkit /path/to/ILSVRC2012_devkit_t12.tar.gz \
-  --output_dir /path/to/imagenet_val
-```
+## Validation
 
 For ImageFolder-style validation data:
 
@@ -91,7 +65,7 @@ val/
     image.jpg
 ```
 
-For CIFAR-10 validation:
+For CIFAR-10 checkpoints:
 
 ```shell
 python test_visualize.py \
@@ -103,11 +77,49 @@ python test_visualize.py \
   --norm cifar10
 ```
 
-You can pass both `--val_dir` and `--input_dir` in one run; validation runs first,
-then visualization images are saved.
+## Prepare ImageNet-1K Validation
+
+```shell
+cd classification
+
+python prepare_imagenet_val.py \
+  --val_tar /path/to/ILSVRC2012_img_val.tar \
+  --devkit /path/to/ILSVRC2012_devkit_t12.tar.gz \
+  --output_dir /path/to/imagenet_val
+```
+
+The output is an ImageFolder-compatible validation directory.
+
+## Faithfulness Metrics
+
+`evaluate_faithfulness.py` computes deletion AUC, insertion AUC, and confidence
+drop at 10/20/30 percent removed patches.
+
+```shell
+cd classification
+
+python evaluate_faithfulness.py \
+  --val_dir /path/to/imagenet_val \
+  --checkpoint /path/to/checkpoint.pth \
+  --model metaspikformer_8_512 \
+  --num_classes 1000 \
+  --time_steps 4 \
+  --target_layers cnn1,cnn2 \
+  --methods sam,gradcam,smg \
+  --num_classes_sample 1000 \
+  --samples_per_class 1 \
+  --steps 10 \
+  --batch_size 4 \
+  --output_csv outputs/faithfulness.csv
+```
+
+The script prints averaged metrics by method/layer and saves all per-image rows
+to CSV.
 
 ## Main Files
 
-- `classification/models.py`: Meta-SpikeFormer model and SAM collection.
-- `classification/test_visualize.py`: folder-based inference and visualization.
-- `classification/prepare_imagenet_val.py`: ImageNet validation-set organizer.
+- `classification/models.py`: Meta-SpikeFormer model and attribution hooks.
+- `classification/test_visualize.py`: folder visualization and validation.
+- `classification/evaluate_faithfulness.py`: deletion/insertion metrics.
+- `classification/prepare_imagenet_val.py`: ImageNet validation organizer.
+- `classification/vis_utils.py`: heatmap normalization and overlay rendering.

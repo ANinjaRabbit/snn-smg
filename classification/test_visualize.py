@@ -46,7 +46,7 @@ def get_args():
     parser.add_argument("--smg_sign", default="positive", choices=["positive", "abs", "all"])
     parser.add_argument(
         "--target_layers",
-        default="cnn,attn3_0,attn3_1,attn4_0",
+        default="cnn",
         help="comma-separated layer groups/names: cnn, attn, cnn1, cnn2, attn3_0...",
     )
     parser.add_argument("--batch_size", default=8, type=int)

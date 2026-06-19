@@ -458,7 +458,7 @@ class Spiking_vit_MetaFormer(nn.Module):
         self.sam_mode = "rate"
         self.sam_maps = {}
         self.grad_cam_maps = {}
-        self.target_layers = "cnn,attn3_0"
+        self.target_layers = "cnn"
         self.smg_sign = "positive"
         self.selected_spikes = {}
         # embed_dim = [64, 128, 256, 512]
@@ -578,7 +578,7 @@ class Spiking_vit_MetaFormer(nn.Module):
             )
         self.apply(self._init_weights)
 
-    def set_target_layers(self, target_layers="cnn,attn3_0"):
+    def set_target_layers(self, target_layers="cnn"):
         self.target_layers = target_layers
         self.selected_spikes = {}
 

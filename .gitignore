@@ -1,5 +1,10 @@
 *.out
+*.log
+*.py[cod]
+*.zip
+*~
 __pycache__/
+.pytest_cache/
 *M.sh
 outputs/
 *.pth
